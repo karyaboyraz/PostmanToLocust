@@ -11,6 +11,7 @@ from collections import defaultdict
 import re
 import logging
 from configparser import ConfigParser
+from urllib.parse import quote, urlparse
 
 # Prometheus metrics exporter
 from flask import Response
@@ -23,9 +24,14 @@ config.read('locust.conf')
 TEST_TYPE = config.get('settings', 'test-type', fallback='api')
 
 # Locust Configurations
-MAX_RESPONSE_TIME = 90
+MAX_RESPONSE_TIME = 90  # seconds
 COLLECTION_FILE_NAME = 'Collections/RAC-TEST.postman_collection.json'
 LOG_FILE = 'locust.log'
+
+# Shared error tracking across all users (thread-safe)
+_error_summary = defaultdict(list)
+_seen_errors = set()
+_error_lock = threading.Lock()
 
 # Configure logging
 logging.basicConfig(
@@ -54,13 +60,13 @@ def replace_placeholders(data):
         }
         for placeholder, value in placeholders.items():
             data = data.replace(placeholder, value)
+        # Fallback: replace any remaining <...> Postman type placeholders with "333"
         return re.sub(r'<[^>]+>', '333', data)
     return data
 
 def replace_path_variables(url, headers, url_variables):
     """ Replace path variables and Postman variables like {{baseUrl}} in URL """
     # First replace Postman variables like {{baseUrl}}
-    # Pattern: {{variableName}}
     postman_vars = re.findall(r'\{\{(\w+)\}\}', url)
     for var_name in postman_vars:
         replacement = None
@@ -68,13 +74,13 @@ def replace_path_variables(url, headers, url_variables):
             replacement = url_variables[var_name]
         elif var_name in headers:
             replacement = headers[var_name]
-        
-        if replacement:
-            # Replace {{varName}} with the value
+
+        if replacement is not None:
             url = url.replace(f'{{{{{var_name}}}}}', str(replacement))
-    
-    # Then replace path variables like :id (these are typically in URL paths)
-    path_variables = re.findall(r':(\w+)', url)
+
+    # Then replace path variables like :id. The leading-letter constraint
+    # avoids matching port numbers (e.g. ":8080") or scheme separator (":/").
+    path_variables = re.findall(r':([a-zA-Z]\w*)', url)
     for var_name in path_variables:
         replacement = None
         if var_name in headers:
@@ -83,9 +89,10 @@ def replace_path_variables(url, headers, url_variables):
             replacement = url_variables[var_name]
         else:
             replacement = replace_placeholders(f"<{var_name}>")
-        
-        url = url.replace(f':{var_name}', str(replacement))
-    
+
+        if replacement is not None:
+            url = url.replace(f':{var_name}', str(replacement))
+
     return url
 
 def parse_json(raw_body):
@@ -101,10 +108,8 @@ class DynamicTaskSet:
         self.parent = parent
         self.url_variables = {}
         self.tasks = []
-        self.error_summary = defaultdict(list)
-        self.seen_errors = set()
 
-        with open(COLLECTION_FILE_NAME) as f:
+        with open(COLLECTION_FILE_NAME, encoding='utf-8') as f:
             self.collection = json.load(f)
 
         self.extract_variables()
@@ -153,11 +158,20 @@ class DynamicTaskSet:
                     if 'raw' in url_data:
                         url = url_data['raw']
                     elif 'path' in url_data:
-                        url = '/'.join(url_data['path'])
+                        path_parts = url_data['path']
+                        if isinstance(path_parts, list):
+                            url = '/'.join(str(p) for p in path_parts)
+                        else:
+                            url = str(path_parts)
                         if 'host' in url_data:
-                            url = f"{url_data['host']}/{url}"
+                            host = url_data['host']
+                            host_str = '.'.join(host) if isinstance(host, list) else str(host)
+                            url = f"{host_str}/{url}"
                         if 'query' in url_data:
-                            query_params = '&'.join([f"{q['key']}={q['value']}" for q in url_data['query']])
+                            query_params = '&'.join(
+                                f"{quote(str(q['key']), safe='')}={quote(str(q.get('value', '')), safe='')}"
+                                for q in url_data['query']
+                            )
                             url = f"{url}?{query_params}"
 
             if not url:
@@ -167,9 +181,8 @@ class DynamicTaskSet:
                        for header in request_item['request'].get('header', [])}
 
             url = replace_path_variables(url, headers, self.url_variables)
-            
+
             # Convert full URL to relative path if it starts with baseUrl
-            from urllib.parse import urlparse
             base_url = self.base_url if hasattr(self, 'base_url') else self.url_variables.get('baseUrl', 'https://www.obilet.com')
             base_url = base_url.rstrip('/')
             
@@ -219,13 +232,14 @@ class DynamicTaskSet:
                         body = parse_json(raw_body)
 
                 # Use the processed URL (now relative path)
-                with request_method(url, headers=headers, json=body, name=url_name, catch_response=False) as response:
-                    error_message = f"{method.upper()} request to {url}. Response: {response.text}"
+                with request_method(url, headers=headers, json=body, name=url_name, catch_response=True) as response:
                     if response.status_code >= 400:
-                        if error_message not in self.seen_errors:
-                            self.seen_errors.add(error_message)
-                            self.error_summary[response.status_code].append(error_message)
-                            response.failure(f"Error: {response.status_code} - {response.text}")
+                        error_message = f"{method.upper()} request to {url}. Response: {response.text}"
+                        with _error_lock:
+                            if error_message not in _seen_errors:
+                                _seen_errors.add(error_message)
+                                _error_summary[response.status_code].append(error_message)
+                        response.failure(f"Error: {response.status_code} - {response.text}")
                     else:
                         self.check_response_time(response)
 
@@ -233,14 +247,16 @@ class DynamicTaskSet:
 
         except KeyError as e:
             error_message = f"KeyError: '{e.args[0]}' not found in the request item or URL."
-            if error_message not in self.seen_errors:
-                self.seen_errors.add(error_message)
-                print(error_message)
+            with _error_lock:
+                if error_message not in _seen_errors:
+                    _seen_errors.add(error_message)
+                    print(error_message)
         except Exception as e:
             error_message = f"Error processing request: {str(e)}"
-            if error_message not in self.seen_errors:
-                self.seen_errors.add(error_message)
-                print(error_message)
+            with _error_lock:
+                if error_message not in _seen_errors:
+                    _seen_errors.add(error_message)
+                    print(error_message)
 
     def replace_url_variables(self, url):
         """ Replaces placeholders in URL """
@@ -251,9 +267,10 @@ class DynamicTaskSet:
             return url
         except KeyError as e:
             error_message = f"KeyError: '{e.args[0]}' not found in the URL or variables."
-            if error_message not in self.seen_errors:
-                self.seen_errors.add(error_message)
-                print(error_message)
+            with _error_lock:
+                if error_message not in _seen_errors:
+                    _seen_errors.add(error_message)
+                    print(error_message)
             return url
 
     def check_response_time(self, response):
@@ -306,45 +323,42 @@ class APITestUser(HttpUser):
         """ Loads dynamic task set when test starts """
         self.dynamic_task_set = DynamicTaskSet(self)
         self.tasks = [task for _, task in self.dynamic_task_set.tasks]
-        self.environment.dynamic_task_set = self.dynamic_task_set
         # Update host from baseUrl variable if available
         if hasattr(self.dynamic_task_set, 'base_url'):
             self.host = self.dynamic_task_set.base_url
             self.environment.host = self.dynamic_task_set.base_url
 
-    @events.test_start.add_listener
-    def on_test_start(environment, **kwargs):
-        """ Called when test starts """
-        # Clear and reinitialize log file
-        try:
-            # Remove old log file if exists
-            if os.path.exists(LOG_FILE):
-                os.remove(LOG_FILE)
 
-            # Reconfigure logging
-            logging.getLogger().handlers = []  # Clear existing handlers
-            logging.basicConfig(
-                filename=LOG_FILE,
-                level=logging.INFO,
-                format='[%(asctime)s] %(levelname)s: %(message)s',
-                filemode='w'
-            )
-            logging.info("Test Started")
-        except Exception as e:
-            print(f"Error handling log file: {str(e)}")
-        print("Test Started")
+@events.test_start.add_listener
+def on_test_start(environment, **kwargs):
+    """ Called when test starts """
+    try:
+        if os.path.exists(LOG_FILE):
+            os.remove(LOG_FILE)
 
-    @events.test_stop.add_listener
-    def on_test_stop(environment, **kwargs):
-        """ Called when test ends """
-        print("Test Ended")
-        dynamic_task_set = getattr(environment, 'dynamic_task_set', None)
-        if dynamic_task_set and dynamic_task_set.error_summary:
-            print("\nError Summary:")
-            for status_code, messages in dynamic_task_set.error_summary.items():
-                print(f"{status_code} Errors:")
-                for message in messages:
-                    print(f" - {message}")
+        logging.getLogger().handlers = []
+        logging.basicConfig(
+            filename=LOG_FILE,
+            level=logging.INFO,
+            format='[%(asctime)s] %(levelname)s: %(message)s',
+            filemode='w'
+        )
+        logging.info("Test Started")
+    except Exception as e:
+        print(f"Error handling log file: {str(e)}")
+    print("Test Started")
+
+
+@events.test_stop.add_listener
+def on_test_stop(environment, **kwargs):
+    """ Called when test ends """
+    print("Test Ended")
+    if _error_summary:
+        print("\nError Summary:")
+        for status_code, messages in _error_summary.items():
+            print(f"{status_code} Errors:")
+            for message in messages:
+                print(f" - {message}")
 
 # Test tipine göre kullanılacak User sınıfını belirle
 if TEST_TYPE.lower() == 'client':
